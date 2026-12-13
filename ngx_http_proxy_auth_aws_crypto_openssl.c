@@ -13,37 +13,25 @@
 #include <openssl/hmac.h>
 
 
-ngx_str_t *
-ngx_http_proxy_auth_aws_sign_sha256(ngx_http_request_t *r,
-    const ngx_str_t *blob, const ngx_str_t *signing_key)
+ngx_int_t
+ngx_http_proxy_auth_aws_sign_sha256(const ngx_str_t *blob,
+    const ngx_str_t *signing_key, u_char *md)
 {
-    const EVP_MD  *evp_md;
-    unsigned int   md_len;
-    u_char         md[EVP_MAX_MD_SIZE];
-    ngx_str_t     *retval;
+    unsigned int  len;
 
-    retval = ngx_palloc(r->pool, sizeof(ngx_str_t));
-    if (retval == NULL) {
-        return NULL;
+    if (signing_key->len > INT_MAX) {
+        return NGX_ERROR;
     }
 
-    evp_md = EVP_sha256();
-    if (HMAC(evp_md, signing_key->data, (int) signing_key->len,
-             blob->data, blob->len, md, &md_len)
-        == NULL)
+    if (HMAC(EVP_sha256(), signing_key->data, (int) signing_key->len,
+             blob->data, blob->len, md, &len)
+        == NULL
+        || len != SHA256_DIGEST_LENGTH)
     {
-        return NULL;
+        return NGX_ERROR;
     }
 
-    retval->data = ngx_pnalloc(r->pool, md_len);
-    if (retval->data == NULL) {
-        return NULL;
-    }
-
-    retval->len = md_len;
-    ngx_memcpy(retval->data, md, md_len);
-
-    return retval;
+    return NGX_OK;
 }
 
 
@@ -51,31 +39,21 @@ ngx_str_t *
 ngx_http_proxy_auth_aws_sign_sha256_hex(ngx_http_request_t *r,
     const ngx_str_t *blob, const ngx_str_t *signing_key)
 {
-    const EVP_MD  *evp_md;
-    unsigned int   md_len;
-    u_char         md[EVP_MAX_MD_SIZE];
-    ngx_str_t     *retval;
+    u_char      md[SHA256_DIGEST_LENGTH];
+    ngx_str_t  *retval;
 
-    retval = ngx_palloc(r->pool, sizeof(ngx_str_t));
+    if (ngx_http_proxy_auth_aws_sign_sha256(blob, signing_key, md) != NGX_OK) {
+        return NULL;
+    }
+
+    retval = ngx_palloc(r->pool, sizeof(ngx_str_t) + sizeof(md) * 2 + 1);
     if (retval == NULL) {
         return NULL;
     }
 
-    evp_md = EVP_sha256();
-    if (HMAC(evp_md, signing_key->data, (int) signing_key->len,
-             blob->data, blob->len, md, &md_len)
-        == NULL)
-    {
-        return NULL;
-    }
-
-    retval->data = ngx_pnalloc(r->pool, md_len * 2 + 1);
-    if (retval->data == NULL) {
-        return NULL;
-    }
-
-    retval->len = md_len * 2;
-    ngx_hex_dump(retval->data, md, md_len);
+    retval->data = (u_char *) (retval + 1);
+    retval->len = sizeof(md) * 2;
+    ngx_hex_dump(retval->data, md, sizeof(md));
     retval->data[retval->len] = '\0';
 
     return retval;

@@ -839,23 +839,13 @@ ngx_http_proxy_auth_aws_generate_signing_key(ngx_http_request_t *r,
     ngx_str_t *secret_key, ngx_str_t *region, ngx_str_t *signature_key,
     ngx_str_t *key_scope)
 {
-    u_char      date_stamp[9];
-    ngx_tm_t    tm;
+    u_char     *k_secret, *signing, date_stamp[9];
+    u_char      md[2][SHA256_DIGEST_LENGTH];
     time_t      now;
-    size_t      key_scope_len;
-    ngx_str_t   service;
-    ngx_str_t   aws4_request;
-    size_t      k_secret_len;
-    u_char     *k_secret;
-    ngx_str_t   data_to_sign_date;
-    ngx_str_t   data_to_sign_region;
-    ngx_str_t   data_to_sign_service;
-    ngx_str_t   data_to_sign_request;
-    ngx_str_t   current_key;
-    ngx_str_t  *k_date;
-    ngx_str_t  *k_region;
-    ngx_str_t  *k_service;
-    ngx_str_t  *k_signing;
+    size_t      key_scope_len, k_secret_len;
+    ngx_tm_t    tm;
+    ngx_int_t   rc;
+    ngx_str_t   date, key, service, aws4_request;
 
     if (secret_key == NULL
         || secret_key->len == 0
@@ -906,6 +896,17 @@ ngx_http_proxy_auth_aws_generate_signing_key(ngx_http_request_t *r,
     ngx_http_proxy_auth_aws_log_debug1(r,
         "generate_signing_key: key_scope=%V", key_scope);
 
+    if (secret_key->len > INT_MAX - 4) {
+        return NGX_ERROR;
+    }
+
+    signing = ngx_pnalloc(r->pool, SHA256_DIGEST_LENGTH);
+    if (signing == NULL) {
+        ngx_http_proxy_auth_aws_log_error(r, "generate_signing_key: failed to "
+                                          "allocate memory for signature_key");
+        return NGX_ERROR;
+    }
+
     k_secret_len = 4 + secret_key->len;
     k_secret = ngx_pnalloc(r->pool, k_secret_len);
     if (k_secret == NULL) {
@@ -920,90 +921,76 @@ ngx_http_proxy_auth_aws_generate_signing_key(ngx_http_request_t *r,
     ngx_http_proxy_auth_aws_log_debug1(r,
         "generate_signing_key: k_secret prepared (length=%uz)", k_secret_len);
 
-    data_to_sign_date.len = 8;
-    data_to_sign_date.data = date_stamp;
-    data_to_sign_region = *region;
-    data_to_sign_service = service;
-    data_to_sign_request = aws4_request;
+    date.len = 8;
+    date.data = date_stamp;
+    key.data = k_secret;
+    key.len = k_secret_len;
+    rc = NGX_ERROR;
 
-    current_key.data = k_secret;
-    current_key.len = k_secret_len;
-
-    /* starting HMAC calculations */
     ngx_http_proxy_auth_aws_log_debug0(r,
         "generate_signing_key: starting HMAC calculations");
 
-    /* Step 1: k_date = HMAC_SHA256("AWS4" + secret_key, date_stamp) */
-    k_date = ngx_http_proxy_auth_aws_sign_sha256(r,
-        &data_to_sign_date, &current_key);
-
-    if (k_date == NULL) {
+    /* Alternate buffers so that the key and output never overlap. */
+    if (ngx_http_proxy_auth_aws_sign_sha256(&date, &key, md[0]) != NGX_OK) {
         ngx_http_proxy_auth_aws_log_error(r,
-            "generate_signing_key: HMAC_SHA256 failed "
-                           "at step k_date");
-        return NGX_ERROR;
+            "generate_signing_key: HMAC_SHA256 failed at step k_date");
+        goto done;
     }
+
+    key.data = md[0];
+    key.len = SHA256_DIGEST_LENGTH;
 
     ngx_http_proxy_auth_aws_log_debug1(r,
-        "generate_signing_key: k_date computed (len=%uz)", k_date->len);
+        "generate_signing_key: k_date computed (len=%uz)", key.len);
 
-    /* Step 2: k_region = HMAC_SHA256(k_date, region) */
-    k_region = ngx_http_proxy_auth_aws_sign_sha256(r,
-        &data_to_sign_region, k_date);
-
-    if (k_region == NULL) {
+    if (ngx_http_proxy_auth_aws_sign_sha256(region, &key, md[1]) != NGX_OK) {
         ngx_http_proxy_auth_aws_log_error(r,
-            "generate_signing_key: HMAC_SHA256 failed "
-                           "at step k_region");
-        return NGX_ERROR;
+            "generate_signing_key: HMAC_SHA256 failed at step k_region");
+        goto done;
     }
+
+    key.data = md[1];
 
     ngx_http_proxy_auth_aws_log_debug1(r,
-        "generate_signing_key: k_region computed (len=%uz)", k_region->len);
+        "generate_signing_key: k_region computed (len=%uz)", key.len);
 
-    /* Step 3: k_service = HMAC_SHA256(k_region, service) */
-    k_service = ngx_http_proxy_auth_aws_sign_sha256(r,
-        &data_to_sign_service, k_region);
-
-    if (k_service == NULL) {
+    if (ngx_http_proxy_auth_aws_sign_sha256(&service, &key, md[0]) != NGX_OK) {
         ngx_http_proxy_auth_aws_log_error(r,
-            "generate_signing_key: HMAC_SHA256 failed "
-                           "at step k_service");
-        return NGX_ERROR;
+            "generate_signing_key: HMAC_SHA256 failed at step k_service");
+        goto done;
     }
+
+    key.data = md[0];
 
     ngx_http_proxy_auth_aws_log_debug1(r,
-        "generate_signing_key: k_service computed (len=%uz)", k_service->len);
+        "generate_signing_key: k_service computed (len=%uz)", key.len);
 
-    /* Step 4: k_signing = HMAC_SHA256(k_service, aws4_request) */
-    k_signing = ngx_http_proxy_auth_aws_sign_sha256(r,
-        &data_to_sign_request, k_service);
-
-    if (k_signing == NULL) {
+    if (ngx_http_proxy_auth_aws_sign_sha256(&aws4_request, &key, signing)
+        != NGX_OK)
+    {
         ngx_http_proxy_auth_aws_log_error(r,
-            "generate_signing_key: HMAC_SHA256 failed "
-                           "at step k_signing");
-        return NGX_ERROR;
+            "generate_signing_key: HMAC_SHA256 failed at step k_signing");
+        goto done;
     }
+
+    key.data = signing;
 
     ngx_http_proxy_auth_aws_log_debug1(r,
-        "generate_signing_key: k_signing computed (len=%uz)", k_signing->len);
+        "generate_signing_key: k_signing computed (len=%uz)", key.len);
 
-    signature_key->data = ngx_pnalloc(r->pool, k_signing->len);
-    if (signature_key->data == NULL) {
-        ngx_http_proxy_auth_aws_log_error(r, "generate_signing_key: failed to "
-                                          "allocate memory for signature_key");
-        return NGX_ERROR;
-    }
-
-    signature_key->len = k_signing->len;
-    ngx_memcpy(signature_key->data, k_signing->data, k_signing->len);
+    *signature_key = key;
+    rc = NGX_OK;
 
     ngx_http_proxy_auth_aws_log_debug1(r,
         "generate_signing_key: signature_key generated (len=%uz)",
         signature_key->len);
 
-    return NGX_OK;
+done:
+
+    ngx_explicit_memzero(k_secret, k_secret_len);
+    ngx_explicit_memzero(md, sizeof(md));
+
+    return rc;
 }
 
 
